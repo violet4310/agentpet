@@ -158,4 +158,99 @@ public enum CodexHookConfig {
         try HookInstaller.writeSettings(HookInstaller.install(into: settings, command: command, events: events),
                                         path: settingsPath)
     }
+
+    /// Converts PascalCase hook event names (e.g. `UserPromptSubmit`) to the
+    /// snake_case keys Codex writes under `[hooks.state]` (`user_prompt_submit`).
+    static func snakeCaseEvent(_ name: String) -> String {
+        var out = ""
+        for (i, ch) in name.enumerated() {
+            if ch.isUppercase {
+                if i > 0 { out.append("_") }
+                out.append(ch.lowercased())
+            } else {
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    /// Parses `[hooks.state."<key>"]` tables in `config.toml` that carry a
+    /// non-empty `trusted_hash` value and returns their table keys.
+    static func trustedHookKeys(in toml: String) -> Set<String> {
+        let lines = (try? statementLines(toml.components(separatedBy: "\n"))) ?? toml.components(separatedBy: "\n")
+        let headerPattern = #"^\s*\[\s*hooks\.state\.(?:"([^"]+)"|'([^']+)')\s*\]\s*(?:#.*)?$"#
+        let hashPattern = #"^\s*(?:trusted_hash|"trusted_hash"|'trusted_hash')\s*=\s*(?:"([^"]+)"|'([^']+)')\s*(?:#.*)?$"#
+        let headerRegex = try? NSRegularExpression(pattern: headerPattern)
+        let hashRegex = try? NSRegularExpression(pattern: hashPattern)
+
+        var trusted: Set<String> = []
+        var currentKey: String? = nil
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("[") {
+                let nsRange = NSRange(line.startIndex..., in: line)
+                if let match = headerRegex?.firstMatch(in: line, range: nsRange) {
+                    let keyRange = Range(match.range(at: 1), in: line) ?? Range(match.range(at: 2), in: line)
+                    currentKey = keyRange.map { String(line[$0]) }
+                } else {
+                    currentKey = nil
+                }
+                continue
+            }
+            if let key = currentKey {
+                let nsRange = NSRange(line.startIndex..., in: line)
+                if let match = hashRegex?.firstMatch(in: line, range: nsRange) {
+                    let valRange = Range(match.range(at: 1), in: line) ?? Range(match.range(at: 2), in: line)
+                    if let valRange, !line[valRange].isEmpty {
+                        trusted.insert(key)
+                    }
+                }
+            }
+        }
+        return trusted
+    }
+
+    /// Returns true when at least one `agentpet` hook entry exists in `hooksJSON`
+    /// and every such entry has a matching `trusted_hash` in Codex's `config.toml`.
+    public static func areAgentPetHooksTrusted(
+        hooksJSON: [String: Any],
+        configTOML: String,
+        hooksPath: String
+    ) -> Bool {
+        guard let hooks = hooksJSON["hooks"] as? [String: Any] else { return false }
+        let trusted = trustedHookKeys(in: configTOML)
+        guard !trusted.isEmpty else { return false }
+
+        var foundAny = false
+        for (event, value) in hooks {
+            guard let groups = value as? [[String: Any]] else { continue }
+            let snake = snakeCaseEvent(event)
+            for (gi, group) in groups.enumerated() {
+                guard let inner = group["hooks"] as? [[String: Any]] else { continue }
+                for (hi, entry) in inner.enumerated() {
+                    guard let cmd = entry["command"] as? String,
+                          cmd.contains("agentpet") && cmd.contains("hook") else { continue }
+                    foundAny = true
+                    let expectedKey = "\(hooksPath):\(snake):\(gi):\(hi)"
+                    if !trusted.contains(expectedKey) {
+                        return false
+                    }
+                }
+            }
+        }
+        return foundAny
+    }
+
+    public static func areAgentPetHooksTrustedOnDisk(
+        hooksPath: String = NSHomeDirectory() + "/.codex/hooks.json",
+        configPath: String = defaultConfigPath()
+    ) -> Bool {
+        guard let data = FileManager.default.contents(atPath: hooksPath),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let toml = try? String(contentsOfFile: configPath, encoding: .utf8) else {
+            return false
+        }
+        return areAgentPetHooksTrusted(hooksJSON: json, configTOML: toml, hooksPath: hooksPath)
+    }
 }

@@ -228,4 +228,66 @@ final class CodexHookConfigTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: config, encoding: .utf8), source)
         XCTAssertEqual(try String(contentsOf: hooks, encoding: .utf8), "not json")
     }
+
+    func testTrustedDetectionReturnsFalseWithoutHooksState() {
+        let hooks: [String: Any] = [
+            "hooks": [
+                "SessionStart": [["hooks": [["type": "command", "command": "\"/Applications/AgentPet.app/Contents/MacOS/agentpet\" hook --agent codex"]]]]
+            ]
+        ]
+        XCTAssertFalse(CodexHookConfig.areAgentPetHooksTrusted(
+            hooksJSON: hooks,
+            configTOML: "[features]\nhooks = true\n",
+            hooksPath: "/Users/test/.codex/hooks.json"
+        ))
+    }
+
+    func testTrustedDetectionMatchesCoexistingHookIndices() {
+        let hooksPath = "/Users/test/.codex/hooks.json"
+        let hooks: [String: Any] = [
+            "hooks": [
+                "SessionStart": [
+                    ["hooks": [["type": "command", "command": "other-tool hook"]]],
+                    ["hooks": [["type": "command", "command": "\"/Applications/AgentPet.app/Contents/MacOS/agentpet\" hook --agent codex"]]],
+                ],
+                "UserPromptSubmit": [
+                    ["hooks": [["type": "command", "command": "\"/Applications/AgentPet.app/Contents/MacOS/agentpet\" hook --agent codex"]]],
+                ],
+            ]
+        ]
+        let onlyOtherTrusted = """
+        [hooks.state."\(hooksPath):session_start:0:0"]
+        trusted_hash = "sha256:aaa"
+        """
+        XCTAssertFalse(CodexHookConfig.areAgentPetHooksTrusted(hooksJSON: hooks, configTOML: onlyOtherTrusted, hooksPath: hooksPath))
+
+        let allAgentPetTrusted = """
+        [hooks.state."\(hooksPath):session_start:0:0"]
+        trusted_hash = "sha256:aaa"
+
+        [hooks.state."\(hooksPath):session_start:1:0"]
+        trusted_hash = "sha256:bbb"
+
+        [hooks.state."\(hooksPath):user_prompt_submit:0:0"]
+        trusted_hash = "sha256:ccc"
+        """
+        XCTAssertTrue(CodexHookConfig.areAgentPetHooksTrusted(hooksJSON: hooks, configTOML: allAgentPetTrusted, hooksPath: hooksPath))
+    }
+
+    func testTrustedDetectionReturnsFalseWhenOnlyPartiallyTrusted() {
+        let hooksPath = "/Users/test/.codex/hooks.json"
+        let hooks: [String: Any] = [
+            "hooks": [
+                "SessionStart": [["hooks": [["type": "command", "command": "agentpet hook --agent codex"]]]],
+                "Stop": [["hooks": [["type": "command", "command": "agentpet hook --agent codex"]]]],
+            ]
+        ]
+        let partial = """
+        [hooks.state."\(hooksPath):session_start:0:0"]
+        trusted_hash = "sha256:aaa"
+        [hooks.state."\(hooksPath):stop:0:0"] # trailing comment
+        trusted_hash = "" # empty hash does not count
+        """
+        XCTAssertFalse(CodexHookConfig.areAgentPetHooksTrusted(hooksJSON: hooks, configTOML: partial, hooksPath: hooksPath))
+    }
 }
